@@ -39,8 +39,6 @@ FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for 
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
-# Print one summary per turn (what Vapi sent, what the model answered). LOG_TURNS=false to silence.
-LOG_TURNS = os.getenv("LOG_TURNS", "true").lower() != "false"
 
 app = FastAPI(title="Vapi Custom LLM - Mizzoni's Aria")
 client: Optional[httpx.AsyncClient] = None
@@ -108,6 +106,33 @@ def sse(obj) -> bytes:
     return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n".encode()
 
 
+ORDER_TOOL = os.getenv("ORDER_TOOL_NAME", "place_mizonis_cherry_orchard_order")
+MAX_ORDER_TRIES = int(os.getenv("MAX_ORDER_TRIES", "2"))
+ORDER_FAIL_TEXT = os.getenv(
+    "ORDER_FAIL_TEXT",
+    "I'm so sorry, I'm not able to put that through right now. Could you give the shop a ring on "
+    "oh eight one eight, eight eight eight, eight oh five? Is there anything else I can help with?")
+
+
+def norm_args(args) -> str:
+    """Same order written differently (spaces, key order) must compare equal."""
+    try:
+        return json.dumps(json.loads(args) if isinstance(args, str) else args, sort_keys=True)
+    except Exception:
+        return str(args).strip()
+
+
+def previous_orders(messages: list) -> list:
+    """Arguments of every order the assistant already sent in this call."""
+    out = []
+    for m in messages:
+        for tc in (m.get("tool_calls") or []) if m.get("role") == "assistant" else []:
+            fn = tc.get("function") or {}
+            if fn.get("name") == ORDER_TOOL:
+                out.append(norm_args(fn.get("arguments", "")))
+    return out
+
+
 def build_upstream_request(body: dict) -> dict:
     req = {
         "model": MODEL,  # Vapi sends its own model name; always use ours
@@ -116,9 +141,17 @@ def build_upstream_request(body: dict) -> dict:
         "max_tokens": body.get("max_tokens") or DEFAULT_MAX_TOKENS,
         "stream": True,
     }
-    if body.get("tools"):
-        req["tools"] = body["tools"]  # keeps Aria's order tool
-        if body.get("tool_choice"):
+    tools = body.get("tools") or []
+    if len(previous_orders(req["messages"])) >= MAX_ORDER_TRIES:
+        # Already tried enough: take the order tool away so it can't loop.
+        tools = [t for t in tools if (t.get("function") or {}).get("name") != ORDER_TOOL]
+        req["messages"] = req["messages"] + [{
+            "role": "system",
+            "content": "The order could not be placed and you must NOT try again. Say exactly: \""
+                       + ORDER_FAIL_TEXT + "\" Then help with anything else."}]
+    if tools:
+        req["tools"] = tools  # keeps Aria's order tool
+        if body.get("tool_choice") and len(tools) == len(body.get("tools") or []):
             req["tool_choice"] = body["tool_choice"]
     if DISABLE_THINKING:
         req["chat_template_kwargs"] = {"enable_thinking": False}
@@ -127,12 +160,60 @@ def build_upstream_request(body: dict) -> dict:
 
 
 async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
+    async for b in guard_tool_calls(req, _stream_from_nvidia(req)):
+        yield b
+
+
+async def guard_tool_calls(req: dict, source: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
+    """Text streams through at once. Tool-call chunks are held until the model finishes
+    (they are never spoken, so this adds no delay). If the model is resending an order it
+    already sent, the tool call is replaced by a polite apology instead."""
+    sent_before = set(previous_orders(req["messages"]))
+    held: list = []
+    calls: dict = {}  # index -> {"name": str, "args": str}
+    async for b in source:
+        if b.startswith(b"data: [DONE]"):
+            break
+        try:
+            chunk = json.loads(b[5:].decode())
+        except Exception:
+            yield b
+            continue
+        has_tool = False
+        for c in chunk.get("choices", []):
+            for tc in (c.get("delta") or {}).get("tool_calls") or []:
+                has_tool = True
+                slot = calls.setdefault(tc.get("index", 0), {"name": "", "args": ""})
+                fn = tc.get("function") or {}
+                slot["name"] += fn.get("name") or ""
+                slot["args"] += fn.get("arguments") or ""
+        if has_tool or held:
+            # once a tool call has started, hold the rest too and drop any extra words
+            for c in chunk.get("choices", []):
+                (c.get("delta") or {}).pop("content", None)
+            held.append(chunk)
+        else:
+            yield b
+
+    duplicate = any(s["name"] == ORDER_TOOL and norm_args(s["args"]) in sent_before
+                    for s in calls.values())
+    if duplicate:
+        print("[guard] model tried to resend the same order: sending apology instead")
+        base = held[0] if held else {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}",
+                                     "created": int(time.time()), "model": MODEL}
+        yield sse(error_chunk(base, ORDER_FAIL_TEXT))
+    else:
+        for chunk in held:
+            yield sse(chunk)
+    yield b"data: [DONE]\n\n"
+
+
+async def _stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
     headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
     if NVIDIA_API_KEY:
         headers["Authorization"] = f"Bearer {NVIDIA_API_KEY}"
 
     think = ThinkFilter()
-    reply_text, reply_tools = [], []
     sent_something = False  # did the caller get any words or a tool call?
     last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
 
@@ -178,14 +259,6 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
                 if any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
                        for c in chunk.get("choices", [])):
                     sent_something = True
-                for c in chunk.get("choices", []):
-                    d = c.get("delta") or {}
-                    if d.get("content"):
-                        reply_text.append(d["content"])
-                    for tc in d.get("tool_calls") or []:
-                        name = (tc.get("function") or {}).get("name")
-                        if name:
-                            reply_tools.append(name)
                 if useful:
                     if not sent_something and any(c.get("finish_reason") for c in chunk.get("choices", [])):
                         # Model finished without saying anything: say the fallback instead of silence.
@@ -207,26 +280,12 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
         print(f"[upstream exception] {e!r}")
         yield sse(error_chunk(last, "Sorry, I'm having a little trouble. Could you say that again?"))
 
-    if LOG_TURNS:
-        print(f"[turn] model replied: {''.join(reply_text)!r} tool_calls={reply_tools}")
     yield b"data: [DONE]\n\n"
 
 
 def error_chunk(last: dict, text: str) -> dict:
     return {**last, "object": "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
-
-
-def log_request(body: dict) -> None:
-    msgs = body.get("messages", [])
-    system = [m for m in msgs if m.get("role") == "system"]
-    sys_text = " ".join(str(m.get("content") or "") for m in system)
-    last_user = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), None)
-    print(f"[turn] {len(msgs)} msgs, roles={[m.get('role') for m in msgs]}")
-    print(f"[turn] system prompt: {len(system)} msg(s), {len(sys_text)} chars: {sys_text[:150]!r}...")
-    print(f"[turn] tools={[t.get('function', {}).get('name') for t in body.get('tools') or []]} "
-          f"temperature={body.get('temperature')} max_tokens={body.get('max_tokens')}")
-    print(f"[turn] caller said: {last_user!r}")
 
 
 # ---------------------------------------------------------------- routes
@@ -244,11 +303,9 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     except Exception:
         return JSONResponse({"error": "Body must be JSON"}, status_code=400)
 
-    if LOG_TURNS:
-        log_request(body)
     req = build_upstream_request(body)
     return StreamingResponse(
         stream_from_nvidia(req),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    )
