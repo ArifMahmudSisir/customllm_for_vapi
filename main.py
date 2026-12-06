@@ -39,6 +39,8 @@ FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for 
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
+# Print one summary per turn (what Vapi sent, what the model answered). LOG_TURNS=false to silence.
+LOG_TURNS = os.getenv("LOG_TURNS", "true").lower() != "false"
 
 app = FastAPI(title="Vapi Custom LLM - Mizzoni's Aria")
 client: Optional[httpx.AsyncClient] = None
@@ -130,6 +132,7 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
         headers["Authorization"] = f"Bearer {NVIDIA_API_KEY}"
 
     think = ThinkFilter()
+    reply_text, reply_tools = [], []
     sent_something = False  # did the caller get any words or a tool call?
     last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
 
@@ -175,6 +178,14 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
                 if any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
                        for c in chunk.get("choices", [])):
                     sent_something = True
+                for c in chunk.get("choices", []):
+                    d = c.get("delta") or {}
+                    if d.get("content"):
+                        reply_text.append(d["content"])
+                    for tc in d.get("tool_calls") or []:
+                        name = (tc.get("function") or {}).get("name")
+                        if name:
+                            reply_tools.append(name)
                 if useful:
                     if not sent_something and any(c.get("finish_reason") for c in chunk.get("choices", [])):
                         # Model finished without saying anything: say the fallback instead of silence.
@@ -196,12 +207,26 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
         print(f"[upstream exception] {e!r}")
         yield sse(error_chunk(last, "Sorry, I'm having a little trouble. Could you say that again?"))
 
+    if LOG_TURNS:
+        print(f"[turn] model replied: {''.join(reply_text)!r} tool_calls={reply_tools}")
     yield b"data: [DONE]\n\n"
 
 
 def error_chunk(last: dict, text: str) -> dict:
     return {**last, "object": "chat.completion.chunk",
             "choices": [{"index": 0, "delta": {"role": "assistant", "content": text}, "finish_reason": "stop"}]}
+
+
+def log_request(body: dict) -> None:
+    msgs = body.get("messages", [])
+    system = [m for m in msgs if m.get("role") == "system"]
+    sys_text = " ".join(str(m.get("content") or "") for m in system)
+    last_user = next((m.get("content") for m in reversed(msgs) if m.get("role") == "user"), None)
+    print(f"[turn] {len(msgs)} msgs, roles={[m.get('role') for m in msgs]}")
+    print(f"[turn] system prompt: {len(system)} msg(s), {len(sys_text)} chars: {sys_text[:150]!r}...")
+    print(f"[turn] tools={[t.get('function', {}).get('name') for t in body.get('tools') or []]} "
+          f"temperature={body.get('temperature')} max_tokens={body.get('max_tokens')}")
+    print(f"[turn] caller said: {last_user!r}")
 
 
 # ---------------------------------------------------------------- routes
@@ -219,9 +244,11 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
     except Exception:
         return JSONResponse({"error": "Body must be JSON"}, status_code=400)
 
+    if LOG_TURNS:
+        log_request(body)
     req = build_upstream_request(body)
     return StreamingResponse(
         stream_from_nvidia(req),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    )
