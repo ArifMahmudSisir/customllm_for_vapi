@@ -30,6 +30,11 @@ DEFAULT_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1500"))
 # Optional extra fields for the NVIDIA request, as JSON. Example to switch reasoning off
 # on models that support it:  LLM_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":false}}'
 EXTRA_BODY = json.loads(os.getenv("LLM_EXTRA_BODY", "{}") or "{}")
+# Reasoning ("thinking") makes replies take 7-15 s and can use up all tokens, leaving an
+# EMPTY answer (Aria goes silent). Off by default. Set DISABLE_THINKING=false to allow it.
+DISABLE_THINKING = os.getenv("DISABLE_THINKING", "true").lower() != "false"
+# Said if the model returns nothing, so the caller never hears silence.
+FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for me?")
 # Optional: if set, Vapi must send "Authorization: Bearer <this value>"
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
@@ -113,6 +118,8 @@ def build_upstream_request(body: dict) -> dict:
         req["tools"] = body["tools"]  # keeps Aria's order tool
         if body.get("tool_choice"):
             req["tool_choice"] = body["tool_choice"]
+    if DISABLE_THINKING:
+        req["chat_template_kwargs"] = {"enable_thinking": False}
     req.update(EXTRA_BODY)
     return req
 
@@ -123,6 +130,7 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
         headers["Authorization"] = f"Bearer {NVIDIA_API_KEY}"
 
     think = ThinkFilter()
+    sent_something = False  # did the caller get any words or a tool call?
     last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
 
     try:
@@ -164,13 +172,26 @@ async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
                             or choice.get("finish_reason"):
                         useful = True
                     choice["delta"] = delta
+                if any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
+                       for c in chunk.get("choices", [])):
+                    sent_something = True
                 if useful:
+                    if not sent_something and any(c.get("finish_reason") for c in chunk.get("choices", [])):
+                        # Model finished without saying anything: say the fallback instead of silence.
+                        print("[empty answer from model] sending fallback text")
+                        yield sse({**last, "object": "chat.completion.chunk",
+                                   "choices": [{"index": 0, "delta": {"content": FALLBACK_TEXT}, "finish_reason": None}]})
+                        sent_something = True
                     yield sse(chunk)
 
             tail = think.flush()
             if tail:
+                sent_something = True
                 yield sse({**last, "object": "chat.completion.chunk",
                            "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": None}]})
+            if not sent_something:
+                print("[empty answer from model] sending fallback text")
+                yield sse(error_chunk(last, FALLBACK_TEXT))
     except httpx.HTTPError as e:
         print(f"[upstream exception] {e!r}")
         yield sse(error_chunk(last, "Sorry, I'm having a little trouble. Could you say that again?"))
