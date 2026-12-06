@@ -10,7 +10,7 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install -r requirements.txt
 
-COPY main.py .
+COPY . .
 
 RUN useradd --create-home --uid 10001 app
 USER app
