@@ -4,5 +4,5 @@ services:
     image: vapi-custom-llm
     env_file: .env
     ports:
-      - "8000:8000"
+      - "12456:8000"
     restart: unless-stopped

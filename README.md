@@ -24,10 +24,10 @@ Or without Compose:
 
 ```bash
 docker build -t vapi-custom-llm .
-docker run -d --env-file .env -p 8000:8000 --restart unless-stopped vapi-custom-llm
+docker run -d --env-file .env -p 12456:8000 --restart unless-stopped vapi-custom-llm
 ```
 
-Check it's up: open `http://your-server:8000/` → `{"ok": true, ...}`
+Check it's up: open `http://your-server:8000/` (or `:12456` with Docker) → `{"ok": true, ...}`
 
 The server must be reachable on public **HTTPS** (e.g. behind Nginx/Caddy,
 or on Render / Railway / a VPS). Vapi rejects localhost, private IPs and URLs
