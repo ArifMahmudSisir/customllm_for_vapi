@@ -22,6 +22,8 @@ import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 
+import utils.transport
+import utils.session
 # ---------------------------------------------------------------- settings
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
@@ -42,9 +44,11 @@ VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
 # Backup request: if the model has not started answering after HEDGE_AFTER seconds (or it
 # fails), send the same turn again to HEDGE_MODEL and use whichever answers first.
-# This cuts the rare 4-50 s stalls down to about HEDGE_AFTER + 1 s. HEDGE_AFTER=0 turns it off.
-HEDGE_AFTER = float(os.getenv("HEDGE_AFTER", "2.0"))
-HEDGE_MODEL = os.getenv("HEDGE_MODEL", "") or MODEL
+# The backup is a DIFFERENT model on purpose: when NVIDIA's main model is busy, a second
+# request to the same model waits in the same queue. step-5-preview scored 21/21 in tests.
+# HEDGE_AFTER=0 turns it off.
+HEDGE_AFTER = float(os.getenv("HEDGE_AFTER", "1.5"))
+HEDGE_MODEL = os.getenv("HEDGE_MODEL", "") or "stepfun-ai/step-5-preview"
 # Ping NVIDIA every few seconds so the connection is already open when the caller speaks
 # (a fresh TLS connection adds 100-300 ms to the turn). 0 turns it off.
 KEEP_WARM_SECONDS = float(os.getenv("KEEP_WARM_SECONDS", "20"))
@@ -247,6 +251,8 @@ async def race(req: dict) -> AsyncIterator[bytes]:
     launch(MODEL)
     hedged = HEDGE_AFTER <= 0
     winner = None
+    finished = False
+    turn = f"msgs={len(req.get('messages', []))}"
     try:
         while winner is None and (alive or not hedged):
             if not alive:  # first try failed before the backup was sent: send it now
@@ -270,7 +276,8 @@ async def race(req: dict) -> AsyncIterator[bytes]:
                 winner = idx
 
         if winner is None:
-            print(f"[turn] all models failed after {loop.time() - t0:.2f}s: sending fallback text")
+            print(f"[turn] {turn} | all models failed after {loop.time() - t0:.2f}s: sending fallback text")
+            finished = True
             yield sse(error_chunk(last, FALLBACK_TEXT if tasks else SORRY_TEXT))
             yield b"data: [DONE]\n\n"
             return
@@ -293,10 +300,15 @@ async def race(req: dict) -> AsyncIterator[bytes]:
                 print(f"[turn] {models[idx]} broke mid-answer: {item!r}")
                 break
             yield item
-        print(f"[turn] model={models[winner]} ({source}) | {kind} | first words {first:.2f}s"
+        finished = True
+        print(f"[turn] model={models[winner]} ({source}) | {kind} | {turn} | first words {first:.2f}s"
               f" | done {loop.time() - t0:.2f}s")
         yield b"data: [DONE]\n\n"
     finally:
+        if not finished:
+            # Vapi hung up on this request, usually because the caller kept talking.
+            state = f"after first words from {models[winner]}" if winner is not None else "before any words"
+            print(f"[turn] {turn} | cancelled by Vapi {state} at {loop.time() - t0:.2f}s")
         for t in tasks:
             t.cancel()
 
@@ -421,4 +433,4 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         stream_from_nvidia(req),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    )
