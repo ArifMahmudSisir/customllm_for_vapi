@@ -11,6 +11,7 @@ Run:   uvicorn main:app --host 0.0.0.0 --port 8000
 Vapi:  Model -> Custom LLM, URL = https://your-domain  (Vapi adds /chat/completions)
 """
 
+import asyncio
 import json
 import os
 import time
@@ -24,9 +25,9 @@ from fastapi.responses import JSONResponse, StreamingResponse
 # ---------------------------------------------------------------- settings
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
-MODEL = os.getenv("LLM_MODEL", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning")
+MODEL = os.getenv("LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
 DEFAULT_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
-DEFAULT_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "1500"))
+DEFAULT_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "400"))  # phone replies are short
 # Optional extra fields for the NVIDIA request, as JSON. Example to switch reasoning off
 # on models that support it:  LLM_EXTRA_BODY='{"chat_template_kwargs":{"enable_thinking":false}}'
 EXTRA_BODY = json.loads(os.getenv("LLM_EXTRA_BODY", "{}") or "{}")
@@ -39,24 +40,55 @@ FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for 
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
+# Backup request: if the model has not started answering after HEDGE_AFTER seconds (or it
+# fails), send the same turn again to HEDGE_MODEL and use whichever answers first.
+# This cuts the rare 4-50 s stalls down to about HEDGE_AFTER + 1 s. HEDGE_AFTER=0 turns it off.
+HEDGE_AFTER = float(os.getenv("HEDGE_AFTER", "2.0"))
+HEDGE_MODEL = os.getenv("HEDGE_MODEL", "") or MODEL
+# Ping NVIDIA every few seconds so the connection is already open when the caller speaks
+# (a fresh TLS connection adds 100-300 ms to the turn). 0 turns it off.
+KEEP_WARM_SECONDS = float(os.getenv("KEEP_WARM_SECONDS", "20"))
 
 app = FastAPI(title="Vapi Custom LLM - Mizzoni's Aria")
 client: Optional[httpx.AsyncClient] = None
+warm_task: Optional[asyncio.Task] = None
+
+
+def auth_headers() -> dict:
+    return {"Authorization": f"Bearer {NVIDIA_API_KEY}"} if NVIDIA_API_KEY else {}
+
+
+async def keep_warm() -> None:
+    while True:
+        try:
+            await client.get(f"{NVIDIA_BASE_URL}/models", headers=auth_headers())
+        except Exception as e:
+            print(f"[keep-warm] {e!r}")
+        await asyncio.sleep(KEEP_WARM_SECONDS)
 
 
 @app.on_event("startup")
 async def startup() -> None:
-    global client
+    global client, warm_task
     # One shared client keeps the connection to NVIDIA open between turns (faster).
+    # httpx closes idle connections after 5 s by default; turns are further apart than that.
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=5.0),
-        limits=httpx.Limits(max_keepalive_connections=20, max_connections=100),
+        limits=httpx.Limits(max_keepalive_connections=20, max_connections=100,
+                            keepalive_expiry=max(60.0, KEEP_WARM_SECONDS * 3)),
         http2=False,
     )
+    if KEEP_WARM_SECONDS > 0:
+        warm_task = asyncio.create_task(keep_warm())
+    print(f"[startup] model={MODEL} | backup={HEDGE_MODEL} after {HEDGE_AFTER}s"
+          f"{' (off)' if HEDGE_AFTER <= 0 else ''} | thinking={'off' if DISABLE_THINKING else 'on'}"
+          f" | max_tokens={DEFAULT_MAX_TOKENS} | keep-warm every {KEEP_WARM_SECONDS}s")
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
+    if warm_task:
+        warm_task.cancel()
     if client:
         await client.aclose()
 
@@ -160,8 +192,113 @@ def build_upstream_request(body: dict) -> dict:
 
 
 async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
-    async for b in guard_tool_calls(req, _stream_from_nvidia(req)):
+    async for b in guard_tool_calls(req, race(req)):
         yield b
+
+
+SORRY_TEXT = "Sorry, I'm having a little trouble. Could you say that again?"
+
+
+class UpstreamFailed(Exception):
+    pass
+
+
+def has_words(b: bytes) -> bool:
+    """True if this SSE chunk carries spoken text or a tool call."""
+    try:
+        chunk = json.loads(b[5:].decode())
+    except Exception:
+        return False
+    return any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
+               for c in chunk.get("choices", []))
+
+
+async def race(req: dict) -> AsyncIterator[bytes]:
+    """Send the turn to the model. If it hasn't started answering within HEDGE_AFTER
+    seconds, or it fails, send a backup request too and stream whichever answers first."""
+    loop = asyncio.get_running_loop()
+    q: asyncio.Queue = asyncio.Queue()
+    tasks: list = []
+    bufs: list = []
+    alive: set = set()
+    END = object()
+
+    async def pump(idx: int, r: dict) -> None:
+        try:
+            async for b in _stream_from_nvidia(r):
+                await q.put((idx, b))
+            await q.put((idx, END))
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            await q.put((idx, e))
+
+    models: list = []
+
+    def launch(model: str) -> None:
+        idx = len(tasks)
+        models.append(model)
+        bufs.append([])
+        alive.add(idx)
+        tasks.append(asyncio.create_task(pump(idx, {**req, "model": model})))
+
+    last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
+    t0 = loop.time()
+    launch(MODEL)
+    hedged = HEDGE_AFTER <= 0
+    winner = None
+    try:
+        while winner is None and (alive or not hedged):
+            if not alive:  # first try failed before the backup was sent: send it now
+                launch(HEDGE_MODEL)
+                hedged = True
+                continue
+            timeout = None if hedged else max(0.0, t0 + HEDGE_AFTER - loop.time())
+            try:
+                idx, item = await asyncio.wait_for(q.get(), timeout)
+            except asyncio.TimeoutError:
+                print(f"[hedge] no answer after {HEDGE_AFTER}s, sending backup to {HEDGE_MODEL}")
+                launch(HEDGE_MODEL)
+                hedged = True
+                continue
+            if item is END or isinstance(item, Exception):
+                print(f"[turn] {models[idx]} failed: {item if item is not END else 'empty answer'}")
+                alive.discard(idx)
+                continue
+            bufs[idx].append(item)
+            if has_words(item):
+                winner = idx
+
+        if winner is None:
+            print(f"[turn] all models failed after {loop.time() - t0:.2f}s: sending fallback text")
+            yield sse(error_chunk(last, FALLBACK_TEXT if tasks else SORRY_TEXT))
+            yield b"data: [DONE]\n\n"
+            return
+
+        first = loop.time() - t0
+        source = "main" if winner == 0 else "backup"
+        kind = "tool call" if any(b'"tool_calls"' in b for b in bufs[winner]) else "speech"
+        for i, t in enumerate(tasks):
+            if i != winner:
+                t.cancel()
+        for b in bufs[winner]:
+            yield b
+        while True:
+            idx, item = await q.get()
+            if idx != winner:
+                continue
+            if item is END:
+                break
+            if isinstance(item, Exception):
+                print(f"[turn] {models[idx]} broke mid-answer: {item!r}")
+                break
+            yield item
+        print(f"[turn] model={models[winner]} ({source}) | {kind} | first words {first:.2f}s"
+              f" | done {loop.time() - t0:.2f}s")
+        yield b"data: [DONE]\n\n"
+    finally:
+        for t in tasks:
+            t.cancel()
 
 
 async def guard_tool_calls(req: dict, source: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
@@ -209,78 +346,54 @@ async def guard_tool_calls(req: dict, source: AsyncIterator[bytes]) -> AsyncIter
 
 
 async def _stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
-    headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
-    if NVIDIA_API_KEY:
-        headers["Authorization"] = f"Bearer {NVIDIA_API_KEY}"
-
+    """Streams one model's answer as SSE chunks (thinking removed). Raises if the model
+    errors; ends without words if it gives an empty answer (race() handles both)."""
+    headers = {"Content-Type": "application/json", "Accept": "text/event-stream", **auth_headers()}
     think = ThinkFilter()
-    sent_something = False  # did the caller get any words or a tool call?
-    last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
+    last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": req["model"]}
 
-    try:
-        async with client.stream("POST", f"{NVIDIA_BASE_URL}/chat/completions",
-                                 json=req, headers=headers) as resp:
-            if resp.status_code != 200:
-                detail = (await resp.aread()).decode(errors="replace")[:500]
-                print(f"[upstream error] {resp.status_code}: {detail}")
-                yield sse(error_chunk(last, "Sorry, I'm having a little trouble. Could you say that again?"))
-                yield b"data: [DONE]\n\n"
-                return
+    async with client.stream("POST", f"{NVIDIA_BASE_URL}/chat/completions",
+                             json=req, headers=headers) as resp:
+        if resp.status_code != 200:
+            detail = (await resp.aread()).decode(errors="replace")[:300].strip()
+            raise UpstreamFailed(f"{req['model']} HTTP {resp.status_code}: {detail}")
 
-            async for line in resp.aiter_lines():
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    chunk = json.loads(data)
-                except json.JSONDecodeError:
-                    continue
-                last.update({k: chunk.get(k, last[k]) for k in ("id", "created", "model")})
+        async for line in resp.aiter_lines():
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                chunk = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            last.update({k: chunk.get(k, last[k]) for k in ("id", "created", "model")})
 
-                useful = False
-                for choice in chunk.get("choices", []):
-                    delta = choice.get("delta") or {}
-                    delta.pop("reasoning_content", None)  # never send thinking to Vapi
-                    delta.pop("reasoning", None)
-                    if isinstance(delta.get("content"), str):
-                        delta["content"] = think.feed(delta["content"])
-                        if delta["content"] == "":
-                            delta.pop("content")
-                    if choice.get("finish_reason"):
-                        tail = think.flush()
-                        if tail:
-                            delta["content"] = delta.get("content", "") + tail
-                    if delta.get("content") or delta.get("tool_calls") or delta.get("role") \
-                            or choice.get("finish_reason"):
-                        useful = True
-                    choice["delta"] = delta
-                if any((c.get("delta") or {}).get("content") or (c.get("delta") or {}).get("tool_calls")
-                       for c in chunk.get("choices", [])):
-                    sent_something = True
-                if useful:
-                    if not sent_something and any(c.get("finish_reason") for c in chunk.get("choices", [])):
-                        # Model finished without saying anything: say the fallback instead of silence.
-                        print("[empty answer from model] sending fallback text")
-                        yield sse({**last, "object": "chat.completion.chunk",
-                                   "choices": [{"index": 0, "delta": {"content": FALLBACK_TEXT}, "finish_reason": None}]})
-                        sent_something = True
-                    yield sse(chunk)
+            useful = False
+            for choice in chunk.get("choices", []):
+                delta = choice.get("delta") or {}
+                delta.pop("reasoning_content", None)  # never send thinking to Vapi
+                delta.pop("reasoning", None)
+                if isinstance(delta.get("content"), str):
+                    delta["content"] = think.feed(delta["content"])
+                    if delta["content"] == "":
+                        delta.pop("content")
+                if choice.get("finish_reason"):
+                    tail = think.flush()
+                    if tail:
+                        delta["content"] = delta.get("content", "") + tail
+                if delta.get("content") or delta.get("tool_calls") or delta.get("role") \
+                        or choice.get("finish_reason"):
+                    useful = True
+                choice["delta"] = delta
+            if useful:
+                yield sse(chunk)
 
-            tail = think.flush()
-            if tail:
-                sent_something = True
-                yield sse({**last, "object": "chat.completion.chunk",
-                           "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": None}]})
-            if not sent_something:
-                print("[empty answer from model] sending fallback text")
-                yield sse(error_chunk(last, FALLBACK_TEXT))
-    except httpx.HTTPError as e:
-        print(f"[upstream exception] {e!r}")
-        yield sse(error_chunk(last, "Sorry, I'm having a little trouble. Could you say that again?"))
-
-    yield b"data: [DONE]\n\n"
+        tail = think.flush()
+        if tail:
+            yield sse({**last, "object": "chat.completion.chunk",
+                       "choices": [{"index": 0, "delta": {"content": tail}, "finish_reason": None}]})
 
 
 def error_chunk(last: dict, text: str) -> dict:
@@ -308,4 +421,4 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         stream_from_nvidia(req),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    )
