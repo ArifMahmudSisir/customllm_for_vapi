@@ -13,14 +13,22 @@ Vapi:  Model -> Custom LLM, URL = https://your-domain  (Vapi adds /chat/completi
 
 import asyncio
 import json
+import hashlib
 import os
+import re
 import time
 import uuid
+from collections import deque
 from typing import AsyncIterator, Optional
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
+
+try:
+    import redis.asyncio as aioredis
+except ImportError:  # cache is optional
+    aioredis = None
 
 # ---------------------------------------------------------------- settings
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
@@ -47,52 +55,112 @@ TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
 # HEDGE_AFTER=0 turns it off.
 HEDGE_AFTER = float(os.getenv("HEDGE_AFTER", "1.5"))
 HEDGE_MODEL = os.getenv("HEDGE_MODEL", "") or "stepfun-ai/step-5-preview"
-# Ping NVIDIA every few seconds so the connection is already open when the caller speaks
-# (a fresh TLS connection adds 100-300 ms to the turn). 0 turns it off.
-KEEP_WARM_SECONDS = float(os.getenv("KEEP_WARM_SECONDS", "20"))
+# NVIDIA allows RPM_LIMIT requests per minute on this key. Every answer (main or backup)
+# counts. We stay a little under NVIDIA's real limit (40).
+RPM_LIMIT = int(os.getenv("RPM_LIMIT", "38"))
+# A backup request is only sent if it leaves at least this many slots free for new turns.
+RPM_BACKUP_RESERVE = int(os.getenv("RPM_BACKUP_RESERVE", "8"))
+# If the minute is full, a new turn waits up to this long for a free slot, then the
+# caller hears FALLBACK_TEXT instead.
+RPM_MAX_WAIT = float(os.getenv("RPM_MAX_WAIT", "4"))
+# Answer cache (Redis). Only plain spoken answers to a caller's FIRST question are cached.
+# Orders and anything involving a tool call always go live to the model.
+REDIS_URL = os.getenv("REDIS_URL", "")
+CACHE_TTL = int(os.getenv("CACHE_TTL", "3600"))
+CACHE_TIMEOUT = float(os.getenv("CACHE_TIMEOUT", "0.05"))  # seconds to wait for Redis
+CACHE_SKIP_WORDS = [w.strip().lower() for w in os.getenv(
+    "CACHE_SKIP_WORDS",
+    "order,i'll have,i will have,i want,i'd like,i would like,add,collection,collect,deliver,"
+    "delivery,takeaway,take away,book,reserve,cancel,change,pay,card,address is,my name"
+).split(",") if w.strip()]
+CACHE_SKIP_RE = re.compile(r"(?<!\w)(" + "|".join(re.escape(w) for w in CACHE_SKIP_WORDS) + r")(?!\w)") \
+    if CACHE_SKIP_WORDS else None
+
+
+class RateLimiter:
+    """Counts requests sent to NVIDIA in the last 60 seconds (one process only)."""
+
+    def __init__(self, limit: int) -> None:
+        self.limit = limit
+        self.sent: deque = deque()
+        self.blocked_until = 0.0  # set when NVIDIA answers 429
+        self.lock = asyncio.Lock()
+
+    def _trim(self, now: float) -> None:
+        while self.sent and now - self.sent[0] >= 60.0:
+            self.sent.popleft()
+
+    def used(self) -> int:
+        self._trim(time.monotonic())
+        return len(self.sent)
+
+    def last_sent(self) -> float:
+        return self.sent[-1] if self.sent else 0.0
+
+    def try_take(self, reserve: int = 0) -> bool:
+        """Take a slot now if one is free (leaving `reserve` slots unused)."""
+        now = time.monotonic()
+        self._trim(now)
+        if now < self.blocked_until or len(self.sent) >= self.limit - reserve:
+            return False
+        self.sent.append(now)
+        return True
+
+    async def take(self, max_wait: float) -> bool:
+        """Wait up to max_wait seconds for a free slot."""
+        deadline = time.monotonic() + max_wait
+        async with self.lock:  # first come, first served
+            while True:
+                if self.try_take():
+                    return True
+                now = time.monotonic()
+                free_at = max(self.blocked_until, self.sent[0] + 60.0 if self.sent else now)
+                if free_at > deadline:
+                    return False
+                await asyncio.sleep(max(0.01, free_at - now))
+
+    def hit_429(self, retry_after: float) -> None:
+        self.blocked_until = max(self.blocked_until, time.monotonic() + retry_after)
+
+
+limiter = RateLimiter(RPM_LIMIT)
 
 app = FastAPI(title="Vapi Custom LLM - Mizzoni's Aria")
 client: Optional[httpx.AsyncClient] = None
-warm_task: Optional[asyncio.Task] = None
+rds = None  # Redis client, or None when the cache is off
 
 
 def auth_headers() -> dict:
     return {"Authorization": f"Bearer {NVIDIA_API_KEY}"} if NVIDIA_API_KEY else {}
 
 
-async def keep_warm() -> None:
-    while True:
-        try:
-            await client.get(f"{NVIDIA_BASE_URL}/models", headers=auth_headers())
-        except Exception as e:
-            print(f"[keep-warm] {e!r}")
-        await asyncio.sleep(KEEP_WARM_SECONDS)
-
-
 @app.on_event("startup")
 async def startup() -> None:
-    global client, warm_task
+    global client, rds
     # One shared client keeps the connection to NVIDIA open between turns (faster).
     # httpx closes idle connections after 5 s by default; turns are further apart than that.
     client = httpx.AsyncClient(
         timeout=httpx.Timeout(TIMEOUT_SECONDS, connect=5.0),
         limits=httpx.Limits(max_keepalive_connections=20, max_connections=100,
-                            keepalive_expiry=max(60.0, KEEP_WARM_SECONDS * 3)),
+                            keepalive_expiry=60.0),
         http2=False,
     )
-    if KEEP_WARM_SECONDS > 0:
-        warm_task = asyncio.create_task(keep_warm())
+    if REDIS_URL and aioredis is not None:
+        rds = aioredis.from_url(REDIS_URL, decode_responses=True)
+    elif REDIS_URL:
+        print("[cache] REDIS_URL is set but the redis package is not installed: cache off")
     print(f"[startup] model={MODEL} | backup={HEDGE_MODEL} after {HEDGE_AFTER}s"
           f"{' (off)' if HEDGE_AFTER <= 0 else ''} | thinking={'off' if DISABLE_THINKING else 'on'}"
-          f" | max_tokens={DEFAULT_MAX_TOKENS} | keep-warm every {KEEP_WARM_SECONDS}s")
+          f" | max_tokens={DEFAULT_MAX_TOKENS} | cache={'on' if rds else 'off'}"
+          f" | limit {RPM_LIMIT}/min (backup needs {RPM_BACKUP_RESERVE} free)")
 
 
 @app.on_event("shutdown")
 async def shutdown() -> None:
-    if warm_task:
-        warm_task.cancel()
     if client:
         await client.aclose()
+    if rds:
+        await rds.aclose()
 
 
 # ------------------------------------------------------- thinking filter
@@ -193,6 +261,67 @@ def build_upstream_request(body: dict) -> dict:
     return req
 
 
+def cache_key(req: dict) -> Optional[str]:
+    """Key for a cacheable turn, or None. Cacheable = the caller's first question, no tools
+    involved yet, no order wording. Everything else must go live to the model."""
+    msgs = req.get("messages", [])
+    users = [m for m in msgs if m.get("role") == "user"]
+    if len(users) != 1 or not isinstance(users[0].get("content"), str):
+        return None
+    if any(m.get("role") == "tool" or m.get("tool_calls") for m in msgs):
+        return None
+    if previous_orders(msgs):
+        return None
+    text = " ".join(users[0]["content"].lower().split())
+    if not text or (CACHE_SKIP_RE and CACHE_SKIP_RE.search(text)):
+        return None
+    system = [m.get("content") for m in msgs if m.get("role") == "system"]
+    blob = json.dumps({"model": MODEL, "system": system, "tools": req.get("tools"), "user": text},
+                      sort_keys=True, ensure_ascii=False)
+    return "llmcache:" + hashlib.sha256(blob.encode()).hexdigest()
+
+
+async def cache_get(key: str) -> Optional[str]:
+    try:
+        return await asyncio.wait_for(rds.get(key), CACHE_TIMEOUT)
+    except Exception as e:
+        print(f"[cache] redis error on get: {e!r}")
+        return None
+
+
+async def cache_put(key: str, text: str) -> None:
+    try:
+        await asyncio.wait_for(rds.set(key, text, ex=CACHE_TTL), 1.0)
+        print(f"[cache] store ({len(text)} chars)")
+    except Exception as e:
+        print(f"[cache] redis error on set: {e!r}")
+
+
+async def cached_stream(req: dict, key: str) -> AsyncIterator[bytes]:
+    """Pass the answer through; afterwards store it if it was clean spoken text only."""
+    text, clean = [], True
+    async for b in stream_from_nvidia(req):
+        yield b
+        if b.startswith(b"data: [DONE]"):
+            continue
+        try:
+            chunk = json.loads(b[5:].decode())
+        except Exception:
+            clean = False
+            continue
+        for c in chunk.get("choices", []):
+            d = c.get("delta") or {}
+            if d.get("tool_calls"):
+                clean = False
+            if isinstance(d.get("content"), str):
+                text.append(d["content"])
+            if c.get("finish_reason") not in (None, "stop"):
+                clean = False
+    answer = "".join(text).strip()
+    if clean and answer and answer not in (FALLBACK_TEXT, SORRY_TEXT, ORDER_FAIL_TEXT):
+        asyncio.create_task(cache_put(key, answer))
+
+
 async def stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
     async for b in guard_tool_calls(req, race(req)):
         yield b
@@ -244,25 +373,40 @@ async def race(req: dict) -> AsyncIterator[bytes]:
         alive.add(idx)
         tasks.append(asyncio.create_task(pump(idx, {**req, "model": model})))
 
+    def launch_backup(why: str) -> None:
+        if limiter.try_take(reserve=RPM_BACKUP_RESERVE):
+            print(f"[hedge] {why}, sending backup to {HEDGE_MODEL}")
+            launch(HEDGE_MODEL)
+        else:
+            print(f"[hedge] {why}, but no backup: {limiter.used()}/{RPM_LIMIT} requests this minute")
+
     last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
     t0 = loop.time()
+    turn = f"msgs={len(req.get('messages', []))}"
+    if not await limiter.take(RPM_MAX_WAIT):
+        print(f"[turn] {turn} | rate limit: {limiter.used()}/{RPM_LIMIT} requests this minute,"
+              f" no slot within {RPM_MAX_WAIT}s: sending fallback text")
+        yield sse(error_chunk(last, FALLBACK_TEXT))
+        yield b"data: [DONE]\n\n"
+        return
+    waited = loop.time() - t0
+    if waited > 0.05:
+        print(f"[turn] {turn} | waited {waited:.2f}s for a rate-limit slot")
     launch(MODEL)
     hedged = HEDGE_AFTER <= 0
     winner = None
     finished = False
-    turn = f"msgs={len(req.get('messages', []))}"
     try:
         while winner is None and (alive or not hedged):
             if not alive:  # first try failed before the backup was sent: send it now
-                launch(HEDGE_MODEL)
+                launch_backup("main model failed")
                 hedged = True
                 continue
             timeout = None if hedged else max(0.0, t0 + HEDGE_AFTER - loop.time())
             try:
                 idx, item = await asyncio.wait_for(q.get(), timeout)
             except asyncio.TimeoutError:
-                print(f"[hedge] no answer after {HEDGE_AFTER}s, sending backup to {HEDGE_MODEL}")
-                launch(HEDGE_MODEL)
+                launch_backup(f"no answer after {HEDGE_AFTER}s")
                 hedged = True
                 continue
             if item is END or isinstance(item, Exception):
@@ -364,6 +508,13 @@ async def _stream_from_nvidia(req: dict) -> AsyncIterator[bytes]:
 
     async with client.stream("POST", f"{NVIDIA_BASE_URL}/chat/completions",
                              json=req, headers=headers) as resp:
+        if resp.status_code == 429:
+            try:
+                wait = float(resp.headers.get("retry-after", "10"))
+            except ValueError:
+                wait = 10.0
+            limiter.hit_429(wait)
+            print(f"[rate-limit] NVIDIA returned 429 for {req['model']}: pausing new requests {wait:.0f}s")
         if resp.status_code != 200:
             detail = (await resp.aread()).decode(errors="replace")[:300].strip()
             raise UpstreamFailed(f"{req['model']} HTTP {resp.status_code}: {detail}")
@@ -427,8 +578,26 @@ async def chat_completions(request: Request, authorization: Optional[str] = Head
         return JSONResponse({"error": "Body must be JSON"}, status_code=400)
 
     req = build_upstream_request(body)
+    stream = stream_from_nvidia(req)
+    if rds:
+        key = cache_key(req)
+        if key is None:
+            print("[cache] skip")
+        else:
+            hit = await cache_get(key)
+            if hit:
+                print(f"[cache] hit ({len(hit)} chars): no request sent to NVIDIA")
+                last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
+
+                async def from_cache() -> AsyncIterator[bytes]:
+                    yield sse(error_chunk(last, hit))
+                    yield b"data: [DONE]\n\n"
+                stream = from_cache()
+            else:
+                print("[cache] miss")
+                stream = cached_stream(req, key)
     return StreamingResponse(
-        stream_from_nvidia(req),
+        stream,
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
-    )
+    )
