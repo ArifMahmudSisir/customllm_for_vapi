@@ -48,18 +48,9 @@ FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for 
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
-# Backup request: if the model has not started answering after HEDGE_AFTER seconds (or it
-# fails), send the same turn again to HEDGE_MODEL and use whichever answers first.
-# The backup is a DIFFERENT model on purpose: when NVIDIA's main model is busy, a second
-# request to the same model waits in the same queue. step-5-preview scored 21/21 in tests.
-# HEDGE_AFTER=0 turns it off.
-HEDGE_AFTER = float(os.getenv("HEDGE_AFTER", "1.5"))
-HEDGE_MODEL = os.getenv("HEDGE_MODEL", "") or "stepfun-ai/step-5-preview"
-# NVIDIA allows RPM_LIMIT requests per minute on this key. Every answer (main or backup)
+# NVIDIA allows RPM_LIMIT requests per minute on this key. Every answer
 # counts. We stay a little under NVIDIA's real limit (40).
 RPM_LIMIT = int(os.getenv("RPM_LIMIT", "38"))
-# A backup request is only sent if it leaves at least this many slots free for new turns.
-RPM_BACKUP_RESERVE = int(os.getenv("RPM_BACKUP_RESERVE", "8"))
 # If the minute is full, a new turn waits up to this long for a free slot, then the
 # caller hears FALLBACK_TEXT instead.
 RPM_MAX_WAIT = float(os.getenv("RPM_MAX_WAIT", "4"))
@@ -149,10 +140,9 @@ async def startup() -> None:
         rds = aioredis.from_url(REDIS_URL, decode_responses=True)
     elif REDIS_URL:
         print("[cache] REDIS_URL is set but the redis package is not installed: cache off")
-    print(f"[startup] model={MODEL} | backup={HEDGE_MODEL} after {HEDGE_AFTER}s"
-          f"{' (off)' if HEDGE_AFTER <= 0 else ''} | thinking={'off' if DISABLE_THINKING else 'on'}"
+    print(f"[startup] model={MODEL} | thinking={'off' if DISABLE_THINKING else 'on'}"
           f" | max_tokens={DEFAULT_MAX_TOKENS} | cache={'on' if rds else 'off'}"
-          f" | limit {RPM_LIMIT}/min (backup needs {RPM_BACKUP_RESERVE} free)")
+          f" | limit {RPM_LIMIT}/min")
 
 
 @app.on_event("shutdown")
@@ -345,41 +335,9 @@ def has_words(b: bytes) -> bool:
 
 
 async def race(req: dict) -> AsyncIterator[bytes]:
-    """Send the turn to the model. If it hasn't started answering within HEDGE_AFTER
-    seconds, or it fails, send a backup request too and stream whichever answers first."""
+    """Send the turn to the model and stream its answer. If it fails or answers with
+    nothing, the caller hears FALLBACK_TEXT instead of silence."""
     loop = asyncio.get_running_loop()
-    q: asyncio.Queue = asyncio.Queue()
-    tasks: list = []
-    bufs: list = []
-    alive: set = set()
-    END = object()
-
-    async def pump(idx: int, r: dict) -> None:
-        try:
-            async for b in _stream_from_nvidia(r):
-                await q.put((idx, b))
-            await q.put((idx, END))
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            await q.put((idx, e))
-
-    models: list = []
-
-    def launch(model: str) -> None:
-        idx = len(tasks)
-        models.append(model)
-        bufs.append([])
-        alive.add(idx)
-        tasks.append(asyncio.create_task(pump(idx, {**req, "model": model})))
-
-    def launch_backup(why: str) -> None:
-        if limiter.try_take(reserve=RPM_BACKUP_RESERVE):
-            print(f"[hedge] {why}, sending backup to {HEDGE_MODEL}")
-            launch(HEDGE_MODEL)
-        else:
-            print(f"[hedge] {why}, but no backup: {limiter.used()}/{RPM_LIMIT} requests this minute")
-
     last = {"id": f"chatcmpl-{uuid.uuid4().hex[:12]}", "created": int(time.time()), "model": MODEL}
     t0 = loop.time()
     turn = f"msgs={len(req.get('messages', []))}"
@@ -392,67 +350,36 @@ async def race(req: dict) -> AsyncIterator[bytes]:
     waited = loop.time() - t0
     if waited > 0.05:
         print(f"[turn] {turn} | waited {waited:.2f}s for a rate-limit slot")
-    launch(MODEL)
-    hedged = HEDGE_AFTER <= 0
-    winner = None
+
+    spoke = False
     finished = False
+    first = 0.0
+    kind = "speech"
     try:
-        while winner is None and (alive or not hedged):
-            if not alive:  # first try failed before the backup was sent: send it now
-                launch_backup("main model failed")
-                hedged = True
-                continue
-            timeout = None if hedged else max(0.0, t0 + HEDGE_AFTER - loop.time())
-            try:
-                idx, item = await asyncio.wait_for(q.get(), timeout)
-            except asyncio.TimeoutError:
-                launch_backup(f"no answer after {HEDGE_AFTER}s")
-                hedged = True
-                continue
-            if item is END or isinstance(item, Exception):
-                print(f"[turn] {models[idx]} failed: {item if item is not END else 'empty answer'}")
-                alive.discard(idx)
-                continue
-            bufs[idx].append(item)
-            if has_words(item):
-                winner = idx
-
-        if winner is None:
-            print(f"[turn] {turn} | all models failed after {loop.time() - t0:.2f}s: sending fallback text")
-            finished = True
-            yield sse(error_chunk(last, FALLBACK_TEXT if tasks else SORRY_TEXT))
-            yield b"data: [DONE]\n\n"
-            return
-
-        first = loop.time() - t0
-        source = "main" if winner == 0 else "backup"
-        kind = "tool call" if any(b'"tool_calls"' in b for b in bufs[winner]) else "speech"
-        for i, t in enumerate(tasks):
-            if i != winner:
-                t.cancel()
-        for b in bufs[winner]:
-            yield b
-        while True:
-            idx, item = await q.get()
-            if idx != winner:
-                continue
-            if item is END:
-                break
-            if isinstance(item, Exception):
-                print(f"[turn] {models[idx]} broke mid-answer: {item!r}")
-                break
-            yield item
+        try:
+            async for b in _stream_from_nvidia(req):
+                if has_words(b):
+                    if not spoke:
+                        first = loop.time() - t0
+                    spoke = True
+                    if b'"tool_calls"' in b:
+                        kind = "tool call"
+                yield b
+        except Exception as e:
+            print(f"[turn] {req['model']} failed: {e!r}")
         finished = True
-        print(f"[turn] model={models[winner]} ({source}) | {kind} | {turn} | first words {first:.2f}s"
-              f" | done {loop.time() - t0:.2f}s")
+        if not spoke:
+            print(f"[turn] {turn} | no answer after {loop.time() - t0:.2f}s: sending fallback text")
+            yield sse(error_chunk(last, FALLBACK_TEXT))
+        else:
+            print(f"[turn] model={req['model']} | {kind} | {turn} | first words {first:.2f}s"
+                  f" | done {loop.time() - t0:.2f}s")
         yield b"data: [DONE]\n\n"
     finally:
         if not finished:
             # Vapi hung up on this request, usually because the caller kept talking.
-            state = f"after first words from {models[winner]}" if winner is not None else "before any words"
+            state = "after first words" if spoke else "before any words"
             print(f"[turn] {turn} | cancelled by Vapi {state} at {loop.time() - t0:.2f}s")
-        for t in tasks:
-            t.cancel()
 
 
 async def guard_tool_calls(req: dict, source: AsyncIterator[bytes]) -> AsyncIterator[bytes]:
