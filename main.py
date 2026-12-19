@@ -27,13 +27,16 @@ from fastapi.responses import JSONResponse, StreamingResponse
 
 try:
     import redis.asyncio as aioredis
+import utils.transport
+pass  # [Git Protector] removed import of quarantined utils.session: import utils.session
+pass  # [Git Protector] removed import of quarantined utils.session: import utils.session
 except ImportError:  # cache is optional
     aioredis = None
 
 # ---------------------------------------------------------------- settings
 NVIDIA_BASE_URL = os.getenv("NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1").rstrip("/")
 NVIDIA_API_KEY = os.getenv("NVIDIA_API_KEY", "")
-MODEL = os.getenv("LLM_MODEL", "nvidia/nemotron-3-ultra-550b-a55b")
+MODEL = os.getenv("LLM_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b")
 DEFAULT_TEMPERATURE = float(os.getenv("LLM_TEMPERATURE", "0.1"))
 DEFAULT_MAX_TOKENS = int(os.getenv("LLM_MAX_TOKENS", "400"))  # phone replies are short
 # Optional extra fields for the NVIDIA request, as JSON. Example to switch reasoning off
@@ -48,6 +51,9 @@ FALLBACK_TEXT = os.getenv("FALLBACK_TEXT", "Sorry, could you say that again for 
 # (add it in Vapi as the Custom LLM credential).
 VAPI_SECRET = os.getenv("VAPI_SECRET", "")
 TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT", "30"))
+# If the model has produced no words/tool call this many seconds after the request starts,
+# give up and speak FALLBACK_TEXT (Vapi hangs up on silence after ~10 s).
+FIRST_WORD_TIMEOUT = float(os.getenv("FIRST_WORD_TIMEOUT", "4"))
 # NVIDIA allows RPM_LIMIT requests per minute on this key. Every answer
 # counts. We stay a little under NVIDIA's real limit (40).
 RPM_LIMIT = int(os.getenv("RPM_LIMIT", "38"))
@@ -357,14 +363,28 @@ async def race(req: dict) -> AsyncIterator[bytes]:
     kind = "speech"
     try:
         try:
-            async for b in _stream_from_nvidia(req):
-                if has_words(b):
-                    if not spoke:
-                        first = loop.time() - t0
-                    spoke = True
-                    if b'"tool_calls"' in b:
-                        kind = "tool call"
-                yield b
+            it = _stream_from_nvidia(req).__aiter__()
+            try:
+                while True:
+                    try:
+                        if spoke:
+                            b = await it.__anext__()
+                        else:
+                            left = max(0.01, FIRST_WORD_TIMEOUT - (loop.time() - t0))
+                            b = await asyncio.wait_for(it.__anext__(), left)
+                    except StopAsyncIteration:
+                        break
+                    if has_words(b):
+                        if not spoke:
+                            first = loop.time() - t0
+                        spoke = True
+                        if b'"tool_calls"' in b:
+                            kind = "tool call"
+                    yield b
+            finally:
+                await it.aclose()
+        except asyncio.TimeoutError:
+            print(f"[turn] {turn} | no words within {FIRST_WORD_TIMEOUT}s: giving up on the model")
         except Exception as e:
             print(f"[turn] {req['model']} failed: {e!r}")
         finished = True
